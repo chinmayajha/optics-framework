@@ -565,13 +565,14 @@ class BLEDriver(DriverInterface):
 
     def _search_opened(self, method: str, box: Optional[tuple[float, float]], name: str) -> bool:
         """Open the search; false when a phone's screen stayed as it was, since keys typed into the app in front can open any page of it."""
-        # A computer's search box leaves most of the screen as it was, so only a phone is checked.
+        # A computer's search box leaves most of the screen as it was, and an app list shows the home screen's labels.
+        checked = self.platform.touch and method not in DRAWER_METHODS
         with _mapped():
             self._leave_for_search(method)
-        start = (self._read_texts() or self._read_texts()) if self.platform.touch else []
+        start = (self._read_texts() or self._read_texts()) if checked else []
         with _mapped():
             self._open_search(method, box)
-        if not self.platform.touch:
+        if not checked:
             return True
         opened = self._read_texts() or self._read_texts()
         if not start or not opened:

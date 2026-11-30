@@ -227,7 +227,7 @@ class NavigationStack:
 
 
 @pytest.mark.parametrize("pops_on, chevron, blank, sent, page", [
-    (("key", "edge"), True, (), ["key"], "General"),
+    (("key", "edge"), False, (), ["key"], "General"),
     (("edge",), True, (), ["key", "swipe"], "General"),
     (("tap",), True, (), ["key", "swipe", "tap"], "General"),
     (("tap",), False, (), ["key", "swipe"], None),
