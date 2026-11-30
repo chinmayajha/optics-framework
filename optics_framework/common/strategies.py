@@ -974,9 +974,14 @@ class StrategyManager:
 
     def only_vision_finds(self, element: str) -> bool:
         """True when only a read of a screenshot (OCR or template matching) can find ``element``, so no lookup waits in the app."""
-        _, text_only = utils.parse_text_only_prefix(element)
+        effective, text_only = utils.parse_text_only_prefix(element)
+        if not text_only:
+            effective = utils.resolve_locator(effective)
         element_type = utils.determine_element_type(element)
-        able = [s for s in self._locate_strategies(text_only) if s.supports(element_type, s.element_source)]
+        able = [
+            s for s in self._locate_strategies(text_only)
+            if s.supports(element_type, s.element_source) and s.can_assert(effective)
+        ]
         return bool(able) and all(_is_vision(s) for s in able)
 
     def _locate_strategies(self, text_only: bool) -> list:
