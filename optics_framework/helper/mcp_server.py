@@ -607,8 +607,8 @@ def _ended_lines(sid: str, steps: dict[str, Any]) -> list[str]:
     if not steps["steps"]:
         return lines
     lines += [f"To make them a suite, read optics://project-format and follow {_skill('write-a-suite')}",
-              "Build the suite only from the recorded rows. Use only keywords this session ran, and keep each "
-              "recorded locator: never replace one with Press By Percentage."]
+              "Build the suite only from the recorded rows. Use only screen keywords this session ran (data and "
+              "control-flow keywords are allowed), and keep each recorded locator: never replace one with Press By Percentage."]
     recording = [steps["modules_csv"].strip(), steps["elements_csv"].strip(), *(f"Note: {note}" for note in steps["notes"])]
     return [*lines, *recording] if len("\n".join([*lines, *recording])) <= _INLINE_MAX_CHARS else lines
 

@@ -173,8 +173,9 @@ these keywords when authoring a suite to run headless via `optics execute`.
   than labels: a bare label can reach OCR when the suite runs.
 
 Start the suite from these two texts, not from an earlier suite:
-- Use only keywords that this session ran. A keyword that did not run live
-  is not tested.
+- Use only screen keywords (taps, typing, assertions) that this session ran.
+  A keyword that did not run live is not tested. Data and control-flow
+  keywords such as `Read Data`, `Condition` and `Run Loop` are allowed.
 - Keep each recorded locator. Do not replace a text or an anchor with
   `Press By Percentage`: a position tap hits what is there, also a banner.
 - Do what each note says, for example remove a number that changes between runs.
