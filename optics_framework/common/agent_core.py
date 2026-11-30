@@ -686,11 +686,12 @@ class Recorder:
         return substitute_vars(value, lambda ref: ("" if ref.name.strip() in known else "$") + "${" + ref.name + "}")
 
     def _element(self, n: int, row: Row, found: Ladder) -> str:
-        for name, values in [*self.existing.items(), *self.elements.items()]:
-            if values and values[0] == found.save[0] and name not in self.secrets:
-                return name
-        name = element_name(row, {*self.existing, *self.elements})
-        self.elements[name] = list(found.save)
+        known = [*self.existing.items(), *self.elements.items()]
+        name = next((name for name, values in known if values and values[0] == found.save[0] and name not in self.secrets), None)
+        if name is None:
+            name = element_name(row, {*self.existing, *self.elements})
+            self.elements[name] = list(found.save)
+        # Each step that uses the element keeps its own note, so curation that drops the first use keeps the warning.
         numbers = re.findall(r"\d+", found.save[-1]) if utils.determine_element_type(found.save[-1]) == "Text" else []
         if numbers:
             self._notes.append((n, (
