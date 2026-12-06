@@ -33,6 +33,7 @@ from rich.text import Text
 
 from optics_framework.common.config_handler import (
     config_from,
+    expand_env,
     is_devices_block,
     load_project_yaml,
     resolve_config_file,
@@ -527,6 +528,9 @@ def _settings_row(driver: str, cfg: dict, folder: str) -> Check:
     if driver == "ble":
         problems.extend(_ble_problems(caps))
         fatal = bool(problems)
+    if driver == "tn3270":
+        problems.extend(_tn3270_problems(cfg, folder))
+        fatal = bool(problems)
     if not problems:
         return Check(name, "ok", "required settings present")
     return Check(name, "fail" if fatal else "warn", "; ".join(problems),
@@ -541,6 +545,55 @@ def _electron_problems(app: Any, folder: str) -> list[str]:
     except OpticsError as exc:
         return [exc.message]
     return [] if Path(command[0]).is_file() else [f"no Electron at {command[0]}"]
+
+
+def _tn3270_problems(cfg: dict, folder: str) -> list[str]:
+    from optics_framework.engines.drivers.tn3270 import (
+        Tn3270Capabilities,
+        _parse_endpoint,
+        resolve_tn3270_cert_path,
+    )
+
+    raw_caps = cfg.get("capabilities") or {}
+    if not isinstance(raw_caps, dict):
+        return ["capabilities: must be a mapping"]
+    problems: list[str] = []
+    try:
+        caps = Tn3270Capabilities.model_validate(raw_caps)
+        raw_url = cfg.get("url")
+        _parse_endpoint(expand_env(raw_url) if isinstance(raw_url, str) else raw_url, caps)
+    except ValidationError as exc:
+        return [f"{'.'.join(map(str, err['loc'])) or 'capabilities'}: {err['msg']}" for err in exc.errors()]
+    except OpticsError as exc:
+        return [exc.message]
+    for cert_field in ("ca_cert", "client_cert", "client_key"):
+        raw_path = getattr(caps, cert_field)
+        if raw_path:
+            resolved = Path(resolve_tn3270_cert_path(raw_path, folder) or raw_path)
+            if not resolved.is_file():
+                problems.append(f"capabilities.{cert_field} not found at {resolved}")
+    return problems
+
+
+_TN3270_HOST = "tn3270 host"
+
+
+def check_mainframe(cfg: dict) -> list[Check]:
+    """Check whether the configured TN3270/TN3270E host responds over TCP."""
+    from optics_framework.engines.drivers.tn3270 import Tn3270Capabilities, _parse_endpoint
+
+    try:
+        caps = Tn3270Capabilities.model_validate(cfg.get("capabilities") or {})
+        raw_url = cfg.get("url")
+        host, port, _ = _parse_endpoint(expand_env(raw_url) if isinstance(raw_url, str) else raw_url, caps)
+    except (ValidationError, OpticsError) as exc:
+        return [Check(_TN3270_HOST, "fail", str(exc), "Edit url/capabilities for tn3270 in config.yaml.")]
+    try:
+        with socket.create_connection((host, port), timeout=1.5):
+            return [Check(_TN3270_HOST, "ok", f"reachable at {host}:{port}")]
+    except OSError as exc:
+        return [Check(_TN3270_HOST, "warn", f"cannot reach {host}:{port} ({exc})",
+                      "Start the TN3270E host or verify url/firewall in config.yaml.")]
 
 
 def _ble_problems(caps: Any) -> list[str]:
@@ -706,6 +759,7 @@ _DRIVER_ROW_NAMES = {
     "selenium": (_SELENIUM_WEBDRIVER,),
     "playwright": (_PLAYWRIGHT_BROWSER,),
     "ble": (_BLE_DONGLE, _BLE_DEVICE),
+    "tn3270": (_TN3270_HOST,),
 }
 
 
@@ -910,7 +964,11 @@ def _machine_sections(stacks: dict[str, dict]) -> list[tuple[str, list[Check]]]:
                     for row in check_desktop(desktop_host, desktop_port, target=target)]
     bluetooth: list[Check] = []
     usb_only: list[Check] = []
+    mainframe: list[Check] = []
     for identifier, stack in stacks.items():
+        tn3270 = _enabled_entries(stack.get("driver_sources")).get("tn3270")
+        if isinstance(tn3270, dict):
+            mainframe.extend(_named(identifier, row) for row in check_mainframe(tn3270))
         ble_caps = _enabled_caps(stack, "driver_sources", "ble")
         rows = check_usb_screen(_enabled_caps(stack, "elements_sources", "usb_screenshot"), ble_caps)
         target, rows = (usb_only, rows) if ble_caps is None else (bluetooth, check_ble(ble_caps) + rows)
@@ -921,6 +979,7 @@ def _machine_sections(stacks: dict[str, dict]) -> list[tuple[str, list[Check]]]:
         ("Web", check_web(_playwright_browser(stacks))),
         ("Bluetooth", bluetooth),
         ("Screen over USB", usb_only),
+        ("Mainframe", mainframe),
     ]
     return [section for section in sections if section[1]]
 

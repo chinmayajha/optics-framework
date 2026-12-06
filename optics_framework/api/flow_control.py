@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Optional, Any, Tuple, Callable, List
 import ast
 import itertools
@@ -32,6 +33,38 @@ NO_SESSION_ELEMENT_PRESENT = "Session elements is not an ElementData instance or
 ENV_SOURCE_PREFIX = "ENV:"
 HAR_HEADER = b'{"log": {"version": "1.2", "creator": {"name": "Optics Framework", "version": "1.0"}, "entries": [\n'
 HAR_TRAILER = b"\n]}}\n"
+_SENSITIVE_API_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-zosmf-csrf-header",
+})
+
+
+def _redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    return {
+        k: ("***" if k.lower() in _SENSITIVE_API_HEADERS else v)
+        for k, v in headers.items()
+    }
+
+
+def _explicit_content_type(headers: Mapping[str, str]) -> str:
+    return next((v for k, v in headers.items() if k.lower() == "content-type"), "")
+
+
+def _is_raw_text_request(body: Any, headers: Mapping[str, str]) -> bool:
+    """True when string ``body`` has an explicit non-JSON ``Content-Type`` header."""
+    if not isinstance(body, str):
+        return False
+    ct = _explicit_content_type(headers)
+    if not ct:
+        return False
+    mime = ct.split(";", 1)[0].strip().lower()
+    return mime != "application/json" and not mime.endswith("+json")
 
 
 # A leading zero marks an id or a code ("007"), not a number.
@@ -1124,7 +1157,9 @@ class FlowControl:
             url, headers, body = self._prepare_request_details(collection, api_def)
         finally:
             self._forget_extracts(api_def)
-        internal_logger.debug(f"[INVOKE_API] Prepared request details: url={url}, headers={headers}, body={body}, method={api_def.request.method}")
+        internal_logger.debug(
+            f"[INVOKE_API] Prepared request details: url={url}, headers={_redact_headers(headers)}, body={body}, method={api_def.request.method}"
+        )
         response = self._execute_request(url, headers, body, api_def.request.method, api_def.request.timeout)
         internal_logger.debug(f"[INVOKE_API] Received response: status_code={response.status_code}")
         try:
@@ -1354,7 +1389,7 @@ class FlowControl:
             "timestamp": datetime.now().isoformat(),
             "method": method,
             "url": url,
-            "headers": headers,
+            "headers": _redact_headers(headers),
             "body": body,
             "status_code": response.status_code,
             "response_body": self._response_body(response),
@@ -1376,13 +1411,20 @@ class FlowControl:
         """Writes API request/response details to a HAR file."""
         parsed_url = urlparse(url)
         query_string = [{"name": k, "value": v} for k, v in parse_qsl(parsed_url.query)]
+        safe_req_headers = _redact_headers(headers)
+        safe_resp_headers = _redact_headers(response.headers)
 
         post_data = None
         request_body_size = 0
         if body:
-            request_body_text = json.dumps(body)
+            if _is_raw_text_request(body, headers):
+                request_body_text = body
+                mime_type = _explicit_content_type(headers) or "text/plain"
+            else:
+                request_body_text = json.dumps(body)
+                mime_type = "application/json"
             request_body_size = len(request_body_text.encode("utf-8"))
-            post_data = {"mimeType": "application/json", "text": request_body_text}
+            post_data = {"mimeType": mime_type, "text": request_body_text}
 
         har_entry = {
             "startedDateTime": start_time.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
@@ -1392,7 +1434,7 @@ class FlowControl:
                 "url": url,
                 "httpVersion": "HTTP/1.1",
                 "cookies": [],
-                "headers": [{"name": k, "value": v} for k, v in headers.items()],
+                "headers": [{"name": k, "value": v} for k, v in safe_req_headers.items()],
                 "queryString": query_string,
                 "postData": post_data,
                 "headersSize": -1,
@@ -1404,7 +1446,7 @@ class FlowControl:
                 "httpVersion": "HTTP/1.1",
                 "cookies": [],
                 "headers": [
-                    {"name": k, "value": v} for k, v in response.headers.items()
+                    {"name": k, "value": v} for k, v in safe_resp_headers.items()
                 ],
                 "content": {
                     "size": len(response.content),
@@ -1440,6 +1482,8 @@ class FlowControl:
 
         if self.session is None:
             raise ValueError(NO_SESSION_PRESENT)
+        if not (api_def.expected_result.extract or api_def.expected_result.jsonpath_assertions):
+            return
         response_data = self._parse_response_json(response)
         if response_data is None:
             return
@@ -1609,6 +1653,13 @@ def _next_redirect_request(
     return next_method, next_headers, next_body, cross_origin
 
 
+def _sent_body(body: Any, headers: Mapping[str, str]) -> dict[str, Any]:
+    """How the request carries ``body``: text with a Content-Type that is not JSON goes as written, anything else as JSON."""
+    if _is_raw_text_request(body, headers):
+        return {"data": body.encode("utf-8")}
+    return {"json": body}
+
+
 def _send_api_request(
     config: Any, method: str, url: str, headers: dict, body: Any, timeout: int,
 ) -> requests.Response:
@@ -1627,9 +1678,9 @@ def _send_api_request(
                 current_method,
                 current_url,
                 headers=current_headers,
-                json=current_body,
                 timeout=hop_timeout,
                 allow_redirects=False,
+                **_sent_body(current_body, current_headers),
             )
             cookies = session.cookies
         location = _redirect_location(response)
