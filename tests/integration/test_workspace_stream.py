@@ -98,9 +98,10 @@ def test_every_subscriber_gets_the_screen_when_it_joins(monkeypatch, chromium):
             )
             updater.start()
             assert got_first.wait(10), "open subscriber never received its first frame"
-            typed = client.post(f"/v1/sessions/{session_id}/action",
-                                json={"mode": "keyword", "keyword": "Enter Text", "params": ["css=#city", "Austin"]})
-            assert typed.status_code == 200, typed.text
+            # A checkbox is painted once; a text field's focus ring is painted in two steps, which are two changes.
+            ticked = client.post(f"/v1/sessions/{session_id}/action",
+                                 json={"mode": "keyword", "keyword": "Press Element", "params": ["css=#terms"]})
+            assert ticked.status_code == 200, ticked.text
             updater.join(timeout=2 * QUIET_S + 10)
         finally:
             client.delete(f"/v1/sessions/{session_id}/stop")

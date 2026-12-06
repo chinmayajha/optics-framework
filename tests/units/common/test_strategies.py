@@ -2,6 +2,8 @@
 import pytest
 from selenium.common.exceptions import InvalidSessionIdException, StaleElementReferenceException, WebDriverException
 
+from optics_framework.common import keyword_outcome
+from optics_framework.common.elementsource_interface import ElementSourceInterface
 from optics_framework.common.error import Code, OpticsError
 from optics_framework.engines.elementsources.appium_find_element import AppiumFindElement
 from tests.units.fakes import Node, Phone, PhoneDriver, PhoneSource, phone_screen
@@ -11,6 +13,36 @@ import optics_framework.engines.drivers.appium  # noqa: F401
 
 def source_of(phone):
     return PhoneSource(phone, PhoneDriver(phone))
+
+
+class TestLocate:
+
+    @pytest.mark.parametrize("element", ["Submit", "submit.png"])
+    def test_a_miss_records_no_time_for_a_vision_strategy_with_no_engine(self, element):
+        results = phone_screen(Phone([])).locate(element)
+        with keyword_outcome.capture() as outcome, pytest.raises(OpticsError):
+            list(results)
+        assert not {"OCR", "Image"} & set(outcome.lookup_s)
+
+
+class TestAssertPresence:
+
+    def test_a_presence_assertion_records_time_for_each_strategy_it_tries(self, fake_time):
+        screen = phone_screen(Phone([Node("Submit", (50, 50), ocr=True)]), ocr=True)
+        with keyword_outcome.capture() as outcome:
+            screen.assert_presence(["Submit"], "Text", timeout=1, rule="any")
+        assert set(outcome.lookup_s) == {"Text", "OCR"}
+        assert all(seconds > 0 for seconds in outcome.lookup_s.values())
+
+
+class WaitOnly(PhoneSource):
+    """A source that can only wait for elements, so an assertion round asks it through the default one-look check."""
+
+    check_elements = ElementSourceInterface.check_elements
+
+    def assert_elements(self, elements, timeout=30, rule="any"):
+        if not any(self.phone.find(element) for element in elements):
+            raise TimeoutError(elements)
 
 
 class TreeLess(PhoneSource):
@@ -47,7 +79,7 @@ class _TableWebDriver:
 class TestEvidenceNeverDecidesTheVerdict:
     def test_a_found_element_passes_when_its_bounds_cannot_be_read(self):
         manager = phone_screen(None, sources=[AppiumFindElement(_TableWebDriver()), source_of(Phone([]))])
-        passed, _, frame = manager.assert_presence(["//button[@name='% CPU']"], "XPath", timeout=1, rule="any")
+        passed, _, frame, _ = manager.assert_presence(["//button[@name='% CPU']"], "XPath", timeout=1, rule="any")
         assert passed is True
         assert frame is not None
 

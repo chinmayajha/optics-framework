@@ -6,6 +6,7 @@ from tests.units.fakes import Node, Phone, ScriptedModel, phone_keywords
 LOGIN = (50, 90)
 SCROLL_DOWN = {"action": "keyword", "keyword": "scroll", "params": ["down"], "completed": False, "reason": "reveal"}
 PRESS_LOGIN = {"action": "keyword", "keyword": "press_element", "params": ["Login"], "completed": True, "reason": "press it"}
+HOLD_LOGIN = {"action": "keyword", "keyword": "long_press_element", "params": ["Login", "2"], "completed": True, "reason": "hold it"}
 
 
 def below_the_fold():
@@ -23,3 +24,11 @@ class TestPressElement:
         with pytest.raises(OpticsError) as caught:
             keywords.action_keyword.press_element("Sign in")
         assert caught.value.code == Code.E0201
+
+
+class TestLongPressElement:
+    def test_a_heal_that_scrolls_to_the_element_and_holds_it(self, tmp_path):
+        phone = below_the_fold()
+        action = phone_keywords(phone, tmp_path, llm=ScriptedModel(SCROLL_DOWN, HOLD_LOGIN)).action_keyword
+        action.long_press_element("Sign in", duration="2")
+        assert (phone.swipes, phone.holds) == (["down"], [(LOGIN, 2.0)])

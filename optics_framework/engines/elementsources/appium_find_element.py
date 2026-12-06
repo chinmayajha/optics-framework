@@ -3,7 +3,6 @@ from typing import Optional, Any, List, Tuple, Callable
 from appium.webdriver.webdriver import WebDriver
 from appium.webdriver.common.appiumby import AppiumBy
 from selenium.common.exceptions import WebDriverException
-from lxml import etree # type: ignore
 from selenium.common.exceptions import NoSuchElementException
 from optics_framework.common.logging_config import internal_logger
 from optics_framework.common.error import ElementNotFound, OpticsError, Code, plain
@@ -11,7 +10,7 @@ from optics_framework.common.elementsource_interface import ElementSourceInterfa
 from optics_framework.common import utils
 from optics_framework.common.session_liveness import raise_if_session_dead
 from optics_framework.engines.drivers.appium import largest_part
-from optics_framework.engines.elementsources.playwright_page_source import masked_page
+from optics_framework.engines.elementsources.playwright_page_source import masked_appium_source
 
 
 class AppiumFindElement(ElementSourceInterface):
@@ -61,14 +60,9 @@ class AppiumFindElement(ElementSourceInterface):
             Tuple[str, str]: (page_source, timestamp)
         """
         # Fetch the current UI tree (page source) from the Appium driver.
-        driver = self._require_driver()
-        page_source = driver.page_source
+        self._require_driver()
+        self.tree, page_source = masked_appium_source(self.driver, str(utils.appium_page_source(self.driver)))
         timestamp = utils.get_timestamp()
-        if callable(getattr(self.driver, "is_web_page", None)) and self.driver.is_web_page():
-            tree, page_source = masked_page(str(page_source))
-            self.tree = tree.getroottree() if tree is not None else None
-        else:
-            self.tree = etree.ElementTree(etree.fromstring(page_source.encode('utf-8')))
         if self.tree is not None:
             self.root = self.tree.getroot()
         else:

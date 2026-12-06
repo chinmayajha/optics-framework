@@ -69,13 +69,17 @@ class BatchExecutor(Executor):
             ))
             raise OpticsError(Code.E0702, message="NO_TEST_CASES_LOADED")
 
+        finish_artifacts = []
+        failed = True
         try:
+            await session.start_run_artifacts(finish_artifacts)
             status = EventStatus.NOT_RUN
             message = "No test case to execute"
             if self.test_case:
                 await runner.run_all(self.cases)
                 all_passed = all(
                     tc.status == "PASS" for tc in runner.result_printer.test_state.values())
+                failed = not all_passed
                 status = EventStatus.PASS if all_passed else EventStatus.FAIL
                 message = "All test cases completed" if all_passed else "Some test cases failed"
             await event_manager.publish_event(Event(
@@ -90,6 +94,8 @@ class BatchExecutor(Executor):
         except Exception as e:
             await event_manager.publish_event(_execution_event(session.session_id, EventStatus.FAIL, EXECUTION_FAILED, e))
             raise
+        finally:
+            await session.finish_run_artifacts(finish_artifacts, failed)
 
 
 class DryRunExecutor(Executor):
@@ -242,7 +248,8 @@ class RunnerFactory:
         dry_run: bool = False,
     ) -> Runner:
         if dry_run:
-            keyword_map = keyword_shapes()
+            # no device opens; FlowControl needs none, and a keyword's dry-run check reads this session's project data
+            keyword_map = keyword_shapes() | build_keywords(session, device=False).keyword_map
         else:
             keyword_map = build_keywords(session, device=session.driver is not None).keyword_map
 

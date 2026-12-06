@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+from optics_framework.common.driver_interface import DriverInterface
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence
@@ -103,14 +104,18 @@ def _end(session: "Session") -> None:
         session.optics.close_element_sources()
     except Exception as e:
         internal_logger.warning("Failed to close the element sources: %s", e)
+    try:
+        session.event_sdk.send_all_events()
+    except Exception as e:
+        internal_logger.warning("Failed to flush session events: %s", e)
     session.inline_templates.clear()
     _release(session.session_id, session._session_dir)
 
 
 def _end_group(group: "Session") -> None:
     group.idle.stop()
-    for ended in [*group.devices.values(), group]:
-        _end(ended)
+    for part in [*group.devices.values(), group]:
+        _end(part)
 
 
 class SessionHandler(ABC):
@@ -209,6 +214,26 @@ class Session:
                 raise OpticsError(code, message=f"Device {identifier} did not connect", cause=error) from error
             connected()
 
+    async def start_run_artifacts(self, finalizers: list[Callable[[bool], list[Path]]]) -> None:
+        output_dir = self.config.execution_output_path
+        if self.config.remote_caller or not output_dir or self.driver is None:
+            return
+        for driver in self.driver.instances:
+            if isinstance(driver, DriverInterface):
+                finish = await asyncio.to_thread(driver.start_run_artifacts, output_dir)
+                if finish is not None:
+                    finalizers.append(finish)
+
+    @staticmethod
+    async def finish_run_artifacts(finalizers: list[Callable[[bool], list[Path]]], failed: bool) -> list[Path]:
+        paths = []
+        for finish in finalizers:
+            try:
+                paths.extend(await asyncio.to_thread(finish, failed))
+            except Exception as exc:
+                internal_logger.warning("Could not finalize run artifacts: %s", exc)
+        return paths
+
     def _open(self, config: Config,
               test_cases: Optional[TestCaseNode],
               modules: Optional[ModuleData],
@@ -264,12 +289,24 @@ class Session:
         self.keyword_lock = asyncio.Lock()
 
 
+class SessionLimitReached(Exception):
+    """A new session would pass ``SessionManager.limit``."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"the limit of {limit} sessions is reached")
+        self.limit = limit
+
+
 class SessionManager(SessionHandler):
     """Manages sessions in memory for both local and hosted execution."""
 
-    def __init__(self):
+    def __init__(self, limit: int = 0):
         self.sessions: Dict[str, Session] = {}
         self._leaving = threading.Lock()
+        self.limit = limit  # 0 is no limit
+        self._opening = 0
+        self._ended = 0  # terminate_all calls, so a session that opened across one is ended too
+        self._count_lock = threading.Lock()
 
     def create_session(self, config: Config,
                        test_cases: Optional[TestCaseNode],
@@ -283,25 +320,48 @@ class SessionManager(SessionHandler):
                        left_after_s: float = 0) -> str:
         """Creates a session with a unique ID; with ``devices``, it holds one session for each of those identifiers.
 
-        With ``left_after_s``, a device that waits is not kept open while the caller sent no call for that long."""
+        With ``left_after_s``, a device that waits is not kept open while the caller sent no call for that long.
+        Raises ``SessionLimitReached`` when ``limit`` sessions are open."""
+        with self._count_lock:
+            # sessions still opening hold their place, since building one takes seconds and starts run in threads
+            if self.limit and len(self.sessions) + self._opening >= self.limit:
+                raise SessionLimitReached(self.limit)
+            self._opening += 1
+            ended = self._ended
         session_id = str(uuid.uuid4())
         store = ElementData() if devices and elements is None else elements
         shared = (modules, store, apis, templates, error_definitions, open_devices)
         own_config = config.model_copy(update={"devices": {}}) if devices else config
-        session = Session(session_id, own_config, test_cases, *shared)
+        session: Optional[Session] = None
         try:
+            session = Session(session_id, own_config, test_cases, *shared)
             for identifier in devices:
                 session.devices[identifier] = _device_session(session, identifier, config, shared)
             session.idle.watch({
                 identifier: device.driver.instances if device.driver else () for identifier, device in session.devices.items()
             }, left_after_s)
         except BaseException:
-            _end_group(session)
+            with self._count_lock:
+                self._opening -= 1
+            if session is not None:
+                _end_group(session)
             raise
-        # Only a whole session is published: terminate_all must not end half of one that is still being built.
-        with self._leaving:
+        # publish and release in one step, so a concurrent start never counts this session twice; only a whole
+        # session is published, so terminate_all never ends half of one that is still being built
+        with self._leaving, self._count_lock:
             self.sessions[session_id] = session
+            self._opening -= 1
+            outlived_shutdown = self._ended != ended
+        if outlived_shutdown:
+            # a shutdown cancelled the start but not this thread, so nobody else would release the device
+            self.terminate_session(session_id)
+            raise RuntimeError(f"session {session_id} finished opening after the server shut its sessions down")
         return session_id
+
+    def in_use(self) -> int:
+        """Open sessions plus those still opening: the count the limit, readiness and a drain go by."""
+        with self._count_lock:
+            return len(self.sessions) + self._opening
 
     def get_session(self, session_id: str) -> Optional[Session]:
         """The session with this ID: one that ``create_session`` made, or the session of one of its devices."""
@@ -333,7 +393,9 @@ class SessionManager(SessionHandler):
         _end_group(group)
 
     def terminate_all(self) -> None:
-        """Terminates every session; one session failing to close does not spare the rest."""
+        """Terminates every session, and each one still opening once it opens; one failing does not spare the rest."""
+        with self._count_lock:
+            self._ended += 1
         for session_id in list(self.sessions):
             try:
                 self.terminate_session(session_id)

@@ -114,19 +114,14 @@ def _children(node: yaml.Node) -> list[yaml.Node]:
     return node.value if isinstance(node, yaml.SequenceNode) else []
 
 
-def resolve_config_file(data: dict, base_dir: str | None) -> dict:
-    """Expand environment references and resolve ``./`` paths against ``base_dir`` in a parsed config file.
+def resolve_config_file(data: dict, base_dir: Optional[str] = None) -> dict:
+    """Expand environment references and, when ``base_dir`` is set, resolve ``./`` paths against it.
 
     With no ``base_dir``, as in generated code that holds a copy of the file, a path stays as written.
     ``element_sources`` is read as ``elements_sources``; when both are set, ``elements_sources`` wins."""
     resolved = _resolve_fields(_Resolver(base_dir), data)
     _register_secret_values(resolved)
     return resolved
-
-
-def refers_to_environment(data: dict) -> bool:
-    """True when a parsed config file holds a ``$`` in a field that ``resolve_config_file`` reads."""
-    return "$" in json.dumps({key: value for key, value in data.items() if key not in _VERBATIM_FIELDS}, default=str)
 
 
 def is_devices_block(value: Any) -> bool:
@@ -184,7 +179,7 @@ def _resolve_device(resolver: "_Resolver", entry: Any) -> Any:
 class _Resolver:
     """Resolves one config file; a container that YAML aliases share is resolved once and stays shared."""
 
-    def __init__(self, base_dir: str | None) -> None:
+    def __init__(self, base_dir: Optional[str]) -> None:
         self.base_dir = base_dir
         self.done: dict[tuple[int, bool, frozenset[str]], Any] = {}
 
@@ -440,6 +435,7 @@ class Config(BaseModel):
     halt_duration: float = 0.1
     ai_self_heal: bool = False
     strict_element_match: bool = False
+    ocr_while_waiting: bool = True
     nl_agent: NLAgentConfig = Field(default_factory=NLAgentConfig)
     popup_rules: List[PopupRule] = Field(default_factory=list)
     permissions: Permissions = Field(default_factory=dict)
@@ -724,3 +720,32 @@ class ConfigHandler:
         if key in self.DEPENDENCY_KEYS:
             return self._enabled_configs.get(key, default if default is not None else [])
         return getattr(self.config, key, default)
+
+
+_AUTH_SCHEME_PREFIX = re.compile(
+    r"^(?:Bearer|Basic|Digest|Token|ApiKey|Negotiate|HOBA|Mutual)\s+",
+    re.IGNORECASE,
+)
+
+
+def mask_env_defaults(value: str, mask: str = "****") -> str:
+    """Redact literal fragments and non-empty ``${NAME:-default}`` fallbacks, preserving ``${NAME}`` tokens and leading auth schemes."""
+    scheme = _AUTH_SCHEME_PREFIX.match(value)
+    prefix = scheme.group(0) if scheme else ""
+    rest = value[len(prefix):]
+    parts: list[str] = []
+    pos = 0
+    for match in _ENV_REFERENCE.finditer(rest):
+        if match.start() > pos:
+            parts.append(mask)
+        braced, default, bare = match.groups()
+        if braced and default and default != mask:
+            parts.append(f"${{{braced}:-{mask}}}")
+        elif braced or bare:
+            parts.append(match.group(0))
+        else:
+            parts.append(mask)
+        pos = match.end()
+    if pos < len(rest):
+        parts.append(mask)
+    return prefix + "".join(parts)

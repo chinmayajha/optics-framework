@@ -39,6 +39,17 @@ def test_from_needs_a_json_object_and_keeps_its_value_out_of_the_error(monkeypat
     assert "secret" not in error.value.message
 
 
+def test_without_base_dir_expands_env_and_keeps_relative_paths(env):
+    resolved = resolve_config_file(
+        {"driver_sources": [{"appium": {"enabled": True, "url": "https://$HUB/wd/hub", "capabilities": {"app": "./app.apk"}}}]}
+    )
+    assert resolved["driver_sources"][0]["appium"] == {
+        "enabled": True,
+        "url": "https://hub.example.com/wd/hub",
+        "capabilities": {"app": "./app.apk"},
+    }
+
+
 def test_a_device_entry_resolves_as_the_top_level_does(env, tmp_path):
     browser = {"enabled": True, "url": "wss://$HUB", "capabilities": {"browser": "$HUB"}}
     entry = {"driver_sources": [{"playwright": browser}], "element_sources": [{"playwright_find_element": {"enabled": True}}],

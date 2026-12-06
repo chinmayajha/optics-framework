@@ -32,7 +32,6 @@ from optics_framework.common.strategies import LocatorStrategy
 from optics_framework.common.agent_core import (
     ADVICE,
     COORDINATE_TAPS,
-    ELEMENT_SLOTS,
     KEYWORD_CLASSES,
     NON_VERIFYING_KEYWORDS,
     RESOURCE_KEYWORDS,
@@ -44,6 +43,7 @@ from optics_framework.common.agent_core import (
     Value,
     as_fail,
     cut,
+    element_params,
     error_hint,
     error_kind,
     error_parts,
@@ -54,9 +54,9 @@ from optics_framework.common.agent_core import (
     visible_params,
 )
 from optics_framework.common.config_handler import DEVICE_IDENTIFIER
-from optics_framework.common.error import Code, OpticsError
+from optics_framework.common.error import ERROR_REGISTRY, Code, OpticsError
 from optics_framework.common.factories import ElementSourceFactory
-from optics_framework.common.http_guard import allowed_hosts, warn_if_exposed
+from optics_framework.common.http_guard import allowed_hosts, cors_origins, http_guards, warn_if_exposed
 from optics_framework.common.image_decode import decode_image
 from optics_framework.common.logging_config import (
     decouple_console_logs,
@@ -142,10 +142,8 @@ _SETUP_SKILLS = {
     "ble": "set-up-bluetooth", "android": "set-up-android", "ios": "set-up-ios", "tizentv": "set-up-tv",
     "lgtv": "set-up-tv", "mac": "set-up-desktop", "windows": "set-up-desktop", "linux": "set-up-desktop",
 }
-# Where a stuck agent reads more, by error code, else by kind; only the failures a page helps with get a link.
+# Where a stuck agent reads more when its error code names no page; only the kinds a page helps with get a link.
 _DOCS_PAGES = {
-    "E0501": "docs/reference/config.md",
-    "E0503": "docs/reference/config.md",
     "invalid_params": "docs/reference/keywords/index.md",
     "unsupported": "docs/reference/keywords/index.md",
     "other": "docs/reference/errors.md",
@@ -206,6 +204,8 @@ _MAX_TEXT_CHARS = 8000
 # The terminate reply carries a recording that fits whole, since an agent reads replies but seldom resources; the rest is room for its last line.
 _INLINE_MAX_CHARS = _MAX_TEXT_CHARS - 200
 _RESULT_CHARS = 2000
+# Get Logs' rows get more room than another result: the reply holds 8,000 characters, and the screen comes after them.
+_LOG_CHARS = 4000
 _FACT_CHARS = 700
 _JPEG_EDGE = 1024
 _JPEG_QUALITY = 70
@@ -400,7 +400,8 @@ def _keyword_page(keyword: str) -> str:
 
 
 def _docs_link(fail: Fail) -> str:
-    page = fail.docs or _DOCS_PAGES.get(fail.code or "") or _DOCS_PAGES.get(fail.kind)
+    spec = ERROR_REGISTRY.get(fail.code or "")
+    page = fail.docs or (spec and spec.docs) or _DOCS_PAGES.get(fail.kind)
     return f" Docs: {DOCS_URL}/{page}" if page else ""
 
 
@@ -426,7 +427,7 @@ def _with_hints(fail: Fail, action: Action) -> Fail:
     fn, example = _keyword_functions().get(action.keyword), _TOOLS[action.verb][1]
     if fn is not None:
         required = ", ".join(
-            f'"{p.name}": "{"e7" if p.name in ELEMENT_SLOTS else f"<{p.name}>"}"'
+            f'"{p.name}": "{"e7" if p.name in element_params(action.keyword) else f"<{p.name}>"}"'
             for p in visible_params(fn) if p.default is inspect.Parameter.empty
         )
         example = f'run_keyword(keyword="{action.keyword}", params={{{required}}})'
@@ -777,10 +778,41 @@ def _step_notes(step: Step, keyword: str) -> list[str]:
         named = step.action.target or step.action.until or next(iter(step.prepared.tried), "")
         lines.append(f'note: "{named}" was found by {step.strategy}, not by an exact locator')
     if step.result is not None and step.ok and step.action.verb == "keyword":
-        # A line break stays visible as \n: an agent that typed two lines must see two lines.
-        text = "\\n".join(" ".join(line.split()) for line in str(step.result).splitlines() if line.strip())
-        lines.append(f"result: {text[:_RESULT_CHARS]}{'…' if len(text) > _RESULT_CHARS else ''}")
+        lines += _result_lines(step.result, keyword)
     return lines
+
+
+def _result_lines(result: Any, keyword: str) -> list[str]:
+    """A keyword's return value; Get Logs' a row per line."""
+    if keyword == "get_logs" and isinstance(result, list):
+        return _log_rows(result)
+    # A line break stays visible as \n: an agent that typed two lines must see two lines.
+    text = "\\n".join(" ".join(line.split()) for line in str(result).splitlines() if line.strip())
+    return [f"result: {text[:_RESULT_CHARS]}{'…' if len(text) > _RESULT_CHARS else ''}"]
+
+
+def _log_rows(records: list[Any]) -> list[str]:
+    """Get Logs' records a row each, the newest whole rows that fit in ``_LOG_CHARS``.
+
+    They come oldest first and the newest matter most, such as a crash that just happened; a row is the message
+    after its level and source, not the record's dict, which takes twice the room. Their order gives the time.
+    """
+    rows = [
+        f"  {r.get('level')} {r.get('source')}: {' '.join(str(r.get('message', '')).split())}"
+        for r in records if isinstance(r, dict)
+    ]
+    shown: list[str] = []
+    used = 0
+    for row in reversed(rows):
+        row = row[:_RESULT_CHARS]
+        if shown and used + len(row) > _LOG_CHARS:
+            break
+        shown.append(row)
+        used += len(row) + 1
+    head = f"result: {len(rows)} log lines, oldest first"
+    if len(shown) < len(rows):
+        head += f"; the newest {len(shown)} shown. Narrow with level, contains or since_last_call to see the rest"
+    return [head, *reversed(shown)]
 
 
 def _step_reply(step: Step, screen: str) -> Any:
@@ -1285,6 +1317,11 @@ def _add_resources(mcp: "FastMCP") -> None:
         ranks them, best first. Read it before recording a step on a row with no unique text or id."""
         return await _locators(session_id, ref)
 
+    @mcp.resource("optics://session/{session_id}/logs", mime_type="application/json")
+    async def session_logs(session_id: str) -> Any:
+        """The app's or browser's newest 200 warning and error log lines as {timestamp, level, source, message}, secrets masked; run_keyword get_logs reads other levels and filters."""
+        return await _observe(session_id, "get_logs", {"level": "warning", "max_lines": "200"})
+
     @mcp.resource("optics://session/{session_id}/steps", mime_type="application/json")
     def session_steps(session_id: str) -> dict[str, Any]:
         """The steps this session ran, with the module and element CSV rows to replay them; kept after it ends."""
@@ -1323,6 +1360,7 @@ def build_server(toolset: str | None = None) -> "FastMCP":
         llm_provider: Annotated[str, Field(description="Self-heal LLM engine.")] = "",
         llm_model: Annotated[str, Field(description="Self-heal LLM model.")] = "",
         strict_element_match: Annotated[bool, Field(description="No fuzzy text matches.")] = False,
+        ocr_while_waiting: Annotated[bool, Field(description="Read text by OCR while a web lookup waits.")] = True,
         devices: Annotated[dict[str, dict[str, Any]], Field(description=(
             'One session per device: {"PH1": {...}, "PH2": {...}}. An entry replaces driver, app, url, '
             "elements_sources, adds to capabilities, and gives values: {name: text} it reads as ${name}."
@@ -1333,6 +1371,7 @@ def build_server(toolset: str | None = None) -> "FastMCP":
         fields = {
             "project_path": project_path or None, "ai_self_heal": ai_self_heal, "llm_provider": llm_provider or None,
             "llm_model": llm_model or None, "strict_element_match": strict_element_match,
+            "ocr_while_waiting": ocr_while_waiting,
         }
         return await _start_each(own, devices, engines, fields)
 
@@ -1523,7 +1562,12 @@ def run_mcp_server(
             warn_if_exposed("optics mcp", host)
             mcp.run(
                 transport=transport, host=host, port=port,
+                # fastmcp's guard runs first and also checks Origin, so it must trust the CORS origins.
                 host_origin_protection="auto", allowed_hosts=allowed_hosts() or None,
+                allowed_origins=cors_origins() or None,
+                # No path skips the token: fastmcp serves no probe, and its path setting can put MCP at "/".
+                # A browser MCP client reads its session from mcp-session-id, so CORS exposes it.
+                middleware=http_guards(open_paths=frozenset(), expose_headers=("mcp-session-id",)),
             )
     finally:
         signal.signal(signal.SIGTERM, previous_handler)

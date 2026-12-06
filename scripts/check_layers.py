@@ -15,7 +15,7 @@ LAYERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("kernel", (
         "common.error", "common.logging_config", "common.async_utils", "common.safe_fs", "common.image_decode",
         "common.google_credentials", "common.caller_policy", "common.instance_fallback", "common.optics_home",
-        "common.xpath_index", "helper.version", "helper.abort", "helper.environment",
+        "common.xpath_index", "common.poll_wait", "helper.version", "helper.abort", "helper.environment",
     )),
     ("utils", ("common.utils",)),
     ("project model", (
@@ -28,10 +28,11 @@ LAYERS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "common.keyword_outcome", "common.runner.printers", "common.runner.event_stream", "helper.pool_report",
     )),
     ("drivers", (
-        "engines.drivers.", "common.driver_interface", "common.session_liveness", "common.popup_screen", "common.idle_devices",
+        "engines.drivers.", "common.driver_interface", "common.session_liveness", "common.popup_screen",
+        "common.session_logs", "common.network_capture", "common.idle_devices",
     )),
     ("locator pipeline", (
-        "common.strategies", "common.text_match", "common.elementsource_interface", "common.image_interface",
+        "common.strategies", "common.ocr_probe", "common.text_match", "common.elementsource_interface", "common.image_interface",
         "common.text_interface", "engines.elementsources.", "engines.vision_models.",
     )),
     ("agent kernel", (
@@ -44,7 +45,7 @@ LAYERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("project reader", ("common.runner.data_reader",)),
     ("execution engine", ("common.execution", "common.runner.repeat_trace", "common.runner.flaky_runs", "common.runner.flaky_causes",
                           "common.runner.test_runnner", "helper.execute")),
-    ("front ends", ("helper.", "optics", "common.expose_api", "common.locator_routes", "common.http_guard", "")),
+    ("front ends", ("helper.", "optics", "common.expose_api", "common.locator_routes", "common.http_guard", "common.server_metrics", "common.server_ops", "")),
 )
 
 

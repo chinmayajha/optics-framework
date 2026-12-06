@@ -1,3 +1,4 @@
+import csv
 import inspect
 import os
 import shutil
@@ -25,6 +26,7 @@ from optics_framework.common.runner.data_reader import (
     is_elements_header,
     merge_dicts,
     read_popup_rules,
+    yaml_section_name,
 )
 from optics_framework.common.session_manager import SessionManager
 from optics_framework.common.error import OpticsError, Code
@@ -233,6 +235,9 @@ def _try_load_config_from_yaml(file_path: str, current_config: Config | None, fo
             yaml_data = resolve_config_file(yaml_data, folder_path)
             return config_from(yaml_data)
 
+        if isinstance(yaml_data, dict) and not yaml_data.keys().isdisjoint(("driver_sources", "elements_sources", "element_sources")):
+            internal_logger.warning(f"{file_path} is not read as the config: a config needs driver_sources and elements_sources (or its alias element_sources); add the one that is missing, an empty list works. "
+                                    "With no config, the run uses the default settings and writes execution_output/ to the current folder.")
         return current_config
     except OpticsError as e:
         abort_with_panel([e.message, "", f"Fix it in {file_path}, then re-run."], e.code.value)
@@ -338,15 +343,9 @@ def _identify_yaml_content(data: Dict) -> Set[str]:
     :param data: Dictionary loaded from YAML file.
     :return: Set of content types ('test_cases', 'modules', 'elements', 'api').
     """
-    content_types = set()
     keys = _normalize_yaml_keys(data)
-
-    if any(k in keys for k in ("test cases", "test_cases", "test-cases", "testcases")):
-        content_types.add("test_cases")
-    if "modules" in keys:
-        content_types.add("modules")
-    if "elements" in keys:
-        content_types.add("elements")
+    # The reader takes a section by the same rule, so a file is read by the key it was sorted by.
+    content_types = {section for key in keys if (section := yaml_section_name(key))}
     if any(k in keys for k in ("api", "apis")):
         content_types.add("api")
 
@@ -389,10 +388,10 @@ def read_csv_headers(file_path: str) -> Optional[Set[str]]:
     :return: Set of header names or None if reading fails.
     """
     try:
-        with open(file_path, "r", encoding="utf-8-sig") as f:
-            header = f.readline().strip().split(",")
+        with open(file_path, "r", encoding="utf-8-sig", newline="") as f:
+            header = next(csv.reader(f), ())
             return {h.strip().lower() for h in header}
-    except (OSError, UnicodeDecodeError) as e:
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
         internal_logger.exception(f"Error reading {file_path}: {e}")
         return None
 
@@ -743,7 +742,7 @@ def _preflight(config: Config | None, folder_path: str = "<folder>") -> StartPro
     test executes so failures surface as guidance instead of a fake
     "Launch App | PASS".
 
-    Checks the first enabled driver from the project's config:
+    Checks enabled drivers in order until one can proceed:
 
     - playwright: self-contained, skipped silently.
     - selenium: probes the configured WebDriver URL (~2s).
@@ -751,11 +750,10 @@ def _preflight(config: Config | None, folder_path: str = "<folder>") -> StartPro
       say Android, additionally requires adb on PATH and one attached device.
       iOS projects get the server probe only.
 
-    On failure returns what is wrong and how to fix it, so the caller can
-    report it before it stops the run (dry_run never invokes this gate). Callers pass
-    ``None`` when no Config is available (e.g. test doubles) and the gate
-    quietly steps aside; a no-driver-enabled config is likewise left to the
-    existing gate in ``BaseRunner._setup_session``.
+    When every enabled driver is blocked, return the first startup problem so
+    the caller can explain why the run stopped. Dry runs never invoke this gate.
+    With no Config, there is nothing to check. ``BaseRunner._setup_session``
+    handles projects without an enabled driver.
 
     Set the environment variable ``OPTICS_SKIP_PREFLIGHT`` to ``1`` or
     ``true`` to skip the entire preflight (e.g. for CI images where servers
@@ -766,21 +764,20 @@ def _preflight(config: Config | None, folder_path: str = "<folder>") -> StartPro
     """
     if os.environ.get(_PREFLIGHT_SKIP_ENV, "").strip().lower() in {"1", "true"}:
         return None
-    enabled = next(
-        ((name, details)
-         for source in (config.driver_sources if config else [])
-         for name, details in source.items()
-         if details.enabled),
-        None,
+    enabled = (
+        (name, details)
+        for source in (config.driver_sources if config else [])
+        for name, details in source.items()
+        if details.enabled
     )
-    if enabled is None:
-        return None
-    name, details = enabled
-    if name == "appium":
-        return _preflight_appium(details, folder_path)
-    if name == "selenium":
-        return _preflight_selenium(details, folder_path)
-    return None
+    checks = {"appium": _preflight_appium, "selenium": _preflight_selenium}
+    first_problem = None
+    for name, details in enabled:
+        check = checks.get(name)
+        if check is None or (problem := check(details, folder_path)) is None:
+            return None
+        first_problem = first_problem or problem
+    return first_problem
 
 
 def _is_local_server(url: str) -> bool:
